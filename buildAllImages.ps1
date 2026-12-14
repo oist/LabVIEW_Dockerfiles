@@ -1,7 +1,9 @@
 #Requires -Version 7.0
 # This script builds the base image (nipm_base, or nipm_base_gocd with -IncludeGoCD), then the LabVIEW images for each requested year.
-# Years are built in parallel, and the images within a year in series (they share most layers).
-# Output from each build is printed with a "[<year>]" prefix and also written to logs\<image>_<tag>.log.
+# The LabVIEW images are built in chains, one per year and bitness, which run in parallel (up to -MaxParallel).
+# Within a chain the images are built in series: the 32-bit cRIO and FPGA images build on the 32-bit base image's
+# layers, while the 64-bit image shares nothing with them beyond the base image (bitness is used from the first RUN).
+# Output from each build is printed with a "[<year> <x86|x64>]" prefix and also written to logs\<image>_<tag>.log.
 # The LabVIEW serial number is masked in the printed output and the log files.
 #
 # Examples:
@@ -40,6 +42,11 @@ Param(
 
   # Docker context to use for all commands, for example 'windows'.
   [string] $Context,
+
+  # Maximum number of image chains (one per year and bitness) built at the same time.
+  # Lower it if the host runs short of memory, disk throughput or bandwidth.
+  [ValidateRange(1, 16)]
+  [int] $MaxParallel = 4,
 
   # Include or exclude GoCD from the images (default is excluded)
   [switch] $IncludeGoCD,
@@ -161,6 +168,7 @@ Try {
           PSTypeName = "BuildConfig";
           description = "32-bit ${year}";
           bitness = "-x86";
+          arch = "x86";
           variant = "base";
           target = "labview_base${TARGET_SUFFIX}";
           tagname = "labview_${year}_daqmx${TAG_SUFFIX}"
@@ -169,6 +177,7 @@ Try {
           PSTypeName = "BuildConfig";
           description = "64-bit ${year}";
           bitness = "";
+          arch = "x64";
           variant = "base";
           target = "labview_base${TARGET_SUFFIX}";
           tagname = "labview_${year}_64_daqmx${TAG_SUFFIX}"
@@ -177,6 +186,7 @@ Try {
           PSTypeName = "BuildConfig";
           description = "${year} cRIO";
           bitness = "-x86";
+          arch = "x86";
           variant = "crio";
           target = "labview_extended${TARGET_SUFFIX}";
           tagname = "labview_${year}_daqmx_crio${TAG_SUFFIX}"
@@ -185,6 +195,7 @@ Try {
           PSTypeName = "BuildConfig";
           description = "${year} FPGA";
           bitness = "-x86";
+          arch = "x86";
           variant = "fpga";
           target = "labview_fpga${TARGET_SUFFIX}";
           tagname = "labview_${year}_fpga${TAG_SUFFIX}"
@@ -193,14 +204,22 @@ Try {
     }
   }
 
-  $configs = $Years | ForEach-Object { [pscustomobject]@{ year = $_; imageConfigs = createBuildConfig $_ } }
+  # One chain per year and bitness. The (longer) 32-bit chains are listed first, so they start first
+  # when -MaxParallel is lower than the number of chains.
+  $buildConfigs = ForEach ($y in $Years) { createBuildConfig $y | Add-Member -NotePropertyName year -NotePropertyValue $y -PassThru }
+  $chains = ForEach ($arch in 'x86', 'x64') {
+    ForEach ($year in $Years) {
+      [pscustomobject]@{ year = $year; arch = $arch; imageConfigs = @($buildConfigs | Where-Object { $_.year -eq $year -and $_.arch -eq $arch }) }
+    }
+  }
   $invokeDockerDefinition = ${function:Invoke-Docker}.ToString()
 
-  # Years are in parallel - images within a target year are in series
-  $results = $configs | ForEach-Object -Parallel {
+  # Chains run in parallel; the images within a chain are built in series
+  $results = $chains | ForEach-Object -ThrottleLimit $MaxParallel -Parallel {
     ${function:Invoke-Docker} = $using:invokeDockerDefinition
     $year = $_.year
-    $prefix = "[$year] "
+    $chainName = "$year $($_.arch)"
+    $prefix = "[$chainName] "
     $failures = @()
     ForEach ($config in $_.imageConfigs) {
       $image = "$using:ImagePrefix/$($config.tagname)"
@@ -219,7 +238,7 @@ Try {
         '--label', "org.opencontainers.image.revision=$using:Revision",
         '--label', "jp.oist.windows.servercore=$using:BaseOS",
         '--label', "jp.oist.labview.year=$year",
-        '--label', "jp.oist.labview.bitness=$(If ($config.bitness) { 'x86' } Else { 'x64' })",
+        '--label', "jp.oist.labview.bitness=$($config.arch)",
         '--label', "jp.oist.labview.variant=$($config.variant)"
       )
       If ($using:GO_SERVER_URL) { $buildArgs += '--build-arg', "GO_SERVER_URL=$using:GO_SERVER_URL" }
@@ -228,7 +247,7 @@ Try {
       $exitCode = Invoke-Docker -Context $using:Context -Secret $using:LABVIEW_SERIAL_NUMBER -Prefix $prefix `
         -LogFile $logFile -Arguments $buildArgs
       If ($exitCode -ne 0) {
-        # Later images for this year are skipped: they would repeat the failing steps.
+        # Later images in this chain are skipped: they build on the failed one. Other chains continue.
         $failures += "build of $tag failed (exit code $exitCode, log: $logFile)"
         break
       }
@@ -242,7 +261,7 @@ Try {
         }
       }
     }
-    [pscustomobject]@{ Year = $year; Failures = $failures }
+    [pscustomobject]@{ Chain = $chainName; Failures = $failures }
   }
 
   $failed = @($results | Where-Object { $_.Failures.Count -gt 0 })
