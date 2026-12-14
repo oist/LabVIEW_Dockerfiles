@@ -6,6 +6,14 @@
 FROM mcr.microsoft.com/windows/servercore:20H2 AS nipm_base
 LABEL maintainer="Christian Butcher <christian.butcher@oist.jp>"
 
+# Use the OS default TLS versions (including TLS 1.2) in .NET Framework applications such as
+# Windows PowerShell 5.1, for both 64-bit and 32-bit processes. Older bases may otherwise fail to download
+# from sites requiring TLS 1.2 (GitHub, ni.com); harmless where it is already the default.
+RUN reg add HKLM\SOFTWARE\Microsoft\.NETFramework\v4.0.30319 /v SchUseStrongCrypto /t REG_DWORD /d 1 /f && `
+    reg add HKLM\SOFTWARE\Microsoft\.NETFramework\v4.0.30319 /v SystemDefaultTlsVersions /t REG_DWORD /d 1 /f && `
+    reg add HKLM\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319 /v SchUseStrongCrypto /t REG_DWORD /d 1 /f && `
+    reg add HKLM\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319 /v SystemDefaultTlsVersions /t REG_DWORD /d 1 /f
+
 # Download NIPM. The URL can be passed as an argument.
 ARG NIPM_Url="https://download.ni.com/support/nipkg/products/ni-package-manager/installers/NIPackageManager26.0.0.exe"
 RUN powershell.exe -Command `
