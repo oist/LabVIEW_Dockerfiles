@@ -83,6 +83,8 @@ Other parameters of `buildAllImages.ps1`:
 - `-Registry registry.example.org` names the images for a private registry (`registry.example.org/oist/labview_2019_daqmx_gocd:261214-ltsc2019`), and `-Push` pushes them after building. Log in first with `docker login registry.example.org`. `-Push` is refused without `-Registry`, since the images contain the LabVIEW serial number.
 - `-Organization` changes the `oist` part of the image names.
 - `-MaxParallel 2` limits how many image chains are built at once (default 4). After the base image, the images are built in one chain per year and bitness: the 32-bit chain builds the base, cRIO and FPGA images in turn (each builds on the previous one), and the 64-bit chain builds its image alongside. Lower this if the host runs short of memory, disk throughput or bandwidth.
+- `-Pull` pulls the servercore image before building the base image, to include Microsoft's latest monthly patches. Without it, a servercore image already on the host is reused.
+- `-ManifestPath images.json` sets where the list of built (and pushed) images is written, as JSON (default `logs\images_<tag>.json`). It is written on failure too, listing only the images that succeeded.
 
 The output of each `docker` command is printed with a `[base]` or `[<year> <x86|x64>]` prefix, and saved in `logs\<image>_<tag>.log`, with the serial number masked.
 Each image is labelled with the commit of this repository it was built from, the base OS, and the LabVIEW year, bitness and variant (`docker inspect --format "{{json .Config.Labels}}" <image>`).

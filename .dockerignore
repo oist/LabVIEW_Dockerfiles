@@ -1,0 +1,10 @@
+# Not needed in the build context. logs\ is written to while the parallel builds send the context.
+.git
+logs
+fake-packages
+FakePackages.zip
+readme_content
+gocd
+*.md
+id_rsa
+ssh_config

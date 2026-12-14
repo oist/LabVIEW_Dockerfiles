@@ -48,6 +48,14 @@ Param(
   [ValidateRange(1, 16)]
   [int] $MaxParallel = 4,
 
+  # Pull the servercore image before building the base image, to pick up its latest monthly patches.
+  # Without it, a servercore image already on the host is reused.
+  [switch] $Pull,
+
+  # JSON file listing the images built (and pushed) by this run, for example for updating GoCD elastic profiles.
+  # Default: logs\images_<TagVersion>.json. It is written on failure too, listing only the images that succeeded.
+  [string] $ManifestPath,
+
   # Include or exclude GoCD from the images (default is excluded)
   [switch] $IncludeGoCD,
   [switch] $SkipGoCDConnection, # See below
@@ -120,6 +128,20 @@ Function Invoke-Docker {
 
 $LogDir = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+If (!$ManifestPath) { $ManifestPath = Join-Path $LogDir "images_$TagVersion.json" }
+$ManifestPath = [System.IO.Path]::GetFullPath($ManifestPath, (Get-Location).Path)
+
+Function Write-Manifest {
+  Param([object[]] $Images)
+  [ordered]@{
+    tag = $TagVersion
+    registry = $Registry
+    revision = $Revision
+    baseOS = $BaseOS
+    images = @($Images)
+  } | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding utf8
+  Write-Host "Wrote the list of built images to $ManifestPath"
+}
 
 Push-Location $PSScriptRoot
 Try {
@@ -128,28 +150,34 @@ Try {
   $baseTarget = If ($IncludeGoCD) {'nipm_base_gocd'} Else {'nipm_base'}
   $baseImage = "$ImagePrefix/$baseTarget"
   $baseImageRef = "${baseImage}:$TagVersion"
+  $baseBuildArgs = @(
+    'build',
+    '-t', "${baseImage}:$TagVersion",
+    '-t', "${baseImage}:latest",
+    '-f', 'Dockerfile.BaseNIPM',
+    '--target', $baseTarget,
+    '--build-arg', "BASE_OS_TAG=$BaseOS",
+    '--label', "org.opencontainers.image.revision=$Revision",
+    '--label', "jp.oist.windows.servercore=$BaseOS"
+  )
+  If ($Pull) { $baseBuildArgs += '--pull' }
+  $baseBuildArgs += '.'
   $exitCode = Invoke-Docker -Context $Context -Secret $LABVIEW_SERIAL_NUMBER -Prefix '[base] ' `
-    -LogFile (Join-Path $LogDir "${baseTarget}_$TagVersion.log") -Arguments @(
-      'build',
-      '-t', "${baseImage}:$TagVersion",
-      '-t', "${baseImage}:latest",
-      '-f', 'Dockerfile.BaseNIPM',
-      '--target', $baseTarget,
-      '--build-arg', "BASE_OS_TAG=$BaseOS",
-      '--label', "org.opencontainers.image.revision=$Revision",
-      '--label', "jp.oist.windows.servercore=$BaseOS",
-      '.'
-    )
+    -LogFile (Join-Path $LogDir "${baseTarget}_$TagVersion.log") -Arguments $baseBuildArgs
   If ($exitCode -ne 0) {
+    Write-Manifest -Images @()
     Write-Error "Exiting because the base image build returned a non-zero exit code ($exitCode)." -ErrorAction Continue
     Exit $exitCode
   }
+  $baseEntry = [pscustomobject]@{ name = $baseTarget; ref = $baseImageRef; year = $null; arch = $null; variant = 'nipm'; pushed = $false }
   If ($Push) {
     $exitCode = Invoke-Docker -Context $Context -Secret $LABVIEW_SERIAL_NUMBER -Prefix '[base] ' -Arguments @('push', "${baseImage}:$TagVersion")
     If ($exitCode -ne 0) {
+      Write-Manifest -Images @($baseEntry)
       Write-Error "Failed to push ${baseImage}:$TagVersion (exit code: $exitCode)." -ErrorAction Continue
       Exit $exitCode
     }
+    $baseEntry.pushed = $true
   }
 
   # The _gocd targets download the agent files from the GoCD server, so are skipped with -SkipGoCDConnection.
@@ -221,6 +249,7 @@ Try {
     $chainName = "$year $($_.arch)"
     $prefix = "[$chainName] "
     $failures = @()
+    $built = @()
     ForEach ($config in $_.imageConfigs) {
       $image = "$using:ImagePrefix/$($config.tagname)"
       $tag = "${image}:$using:TagVersion"
@@ -252,17 +281,22 @@ Try {
         break
       }
       Write-Host -ForegroundColor Green "${prefix}Finished building the $($config.description) image ($tag)"
+      $entry = [pscustomobject]@{ name = $config.tagname; ref = $tag; year = $year; arch = $config.arch; variant = $config.variant; pushed = $false }
       If ($using:Push) {
         $exitCode = Invoke-Docker -Context $using:Context -Secret $using:LABVIEW_SERIAL_NUMBER -Prefix $prefix -Arguments @('push', $tag)
         If ($exitCode -ne 0) {
           $failures += "push of $tag failed (exit code $exitCode)"
         } Else {
+          $entry.pushed = $true
           Write-Host -ForegroundColor Green "${prefix}Pushed $tag"
         }
       }
+      $built += $entry
     }
-    [pscustomobject]@{ Chain = $chainName; Failures = $failures }
+    [pscustomobject]@{ Chain = $chainName; Failures = $failures; Built = $built }
   }
+
+  Write-Manifest -Images (@($baseEntry) + @($results | ForEach-Object { $_.Built }))
 
   $failed = @($results | Where-Object { $_.Failures.Count -gt 0 })
   If ($failed.Count -gt 0) {
