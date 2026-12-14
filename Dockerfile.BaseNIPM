@@ -1,10 +1,15 @@
 # escape=`
-FROM mcr.microsoft.com/windows/servercore:20H2
+# Two targets:
+#   nipm_base       NIPM, 7-Zip, Git and PowerShell 7 (for any CI system).
+#   nipm_base_gocd  nipm_base plus OpenJDK and go-agent.ps1, for GoCD elastic agents.
+# Select one with --target; buildAllImages.ps1 does this according to -IncludeGoCD.
+FROM mcr.microsoft.com/windows/servercore:20H2 AS nipm_base
 LABEL maintainer="Christian Butcher <christian.butcher@oist.jp>"
 
 # Download NIPM. The URL can be passed as an argument.
 ARG NIPM_Url="https://download.ni.com/support/nipkg/products/ni-package-manager/installers/NIPackageManager26.0.0.exe"
 RUN powershell.exe -Command `
+    $ProgressPreference = 'SilentlyContinue'; `
     $ErrorActionPreference = 'Stop'; `
     Invoke-WebRequest -Uri $env:NIPM_Url -OutFile nipm_installer.exe ; `
     # Install NIPM
@@ -55,3 +60,20 @@ RUN ["pwsh", "-Command", "$PSVersionTable"]
 
 # This is added relating to https://stackoverflow.com/questions/21277806/fatal-early-eof-fatal-index-pack-failed
 RUN ["git", "config", "--global", "core.compression", "0"]
+
+
+FROM nipm_base AS nipm_base_gocd
+# Add OpenJDK, used by go-agent.ps1 to run the GoCD agent (the installer adds java to the PATH).
+# The shell is PowerShell here (SHELL above), so no powershell.exe wrapper is needed.
+ARG JDK_Url="https://aka.ms/download-jdk/microsoft-jdk-25.0.0-windows-x64.msi"
+RUN $ProgressPreference = 'SilentlyContinue'; `
+	$ErrorActionPreference = 'Stop'; `
+	Invoke-WebRequest -Uri $env:JDK_Url -OutFile openjdk_installer.msi ; `
+	Start-Process -wait .\openjdk_installer.msi -ArgumentList '/passive','/norestart','/qn' ; `
+	Remove-Item openjdk_installer.msi;
+RUN java --version
+
+# The LabVIEW _gocd stages in Dockerfile.general copy go-agent.ps1 again, so it can be updated without
+# rebuilding this image; this copy covers images built with -SkipGoCDConnection.
+ADD go-agent.ps1 .
+CMD .\go-agent.ps1

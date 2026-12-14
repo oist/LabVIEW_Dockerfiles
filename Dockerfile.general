@@ -3,8 +3,10 @@
 # Set these with --build-arg year=2019 --build-arg bitness="" or similar
 ARG year=2021
 ARG bitness="-x86"
+# The image built from Dockerfile.BaseNIPM: nipm_base, or nipm_base_gocd for the _gocd targets.
+ARG BASE_IMAGE=oist/nipm_base:latest
 
-FROM oist/nipm_base:latest AS labview_prep
+FROM ${BASE_IMAGE} AS labview_prep
 LABEL maintainer="Christian Butcher <christian.butcher@oist.jp>"
 # Copy in the ARG values
 ARG year

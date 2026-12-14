@@ -1,6 +1,5 @@
-# This script builds all containers in series.
-# The 64-bit version can be built in parallel to save some time, but that makes this script far more complicated.
-# If you want to do that, you can simply copy the commands from here and run them in two separate PowerShell terminals.
+#Requires -Version 7.0
+# This script builds the base image (nipm_base, or nipm_base_gocd with -IncludeGoCD), then the LabVIEW images.
 
 # Validate that a serial number was provided
 # The validate pattern here protects against picking up '-LABVIEW_SERIAL_NUMBER="blah"' via positional parameter
@@ -52,13 +51,16 @@ $TAG_VERSION=(Get-Date -Format 'yyMMdd')
 $CONTEXT_FLAG = If ($Context) {"-c $Context"} Else {" "}
 
 # Build the base image for GoCD
-$DOCKERFILE_BASE = If ($IncludeGoCD) {'.\Dockerfile.GoCD_Base'} Else {'.\Dockerfile.BaseNIPM'}
+$baseTarget = If ($IncludeGoCD) {'nipm_base_gocd'} Else {'nipm_base'}
+$baseImage = "$ORG_TAG_NAME/$baseTarget"
+$baseImageRef = "${baseImage}:$TAG_VERSION"
 $process = (Start-Process -Wait -PassThru docker -NoNewWindow -ArgumentList `
   "$CONTEXT_FLAG",`
   "build",`
-  "-t $ORG_TAG_NAME/nipm_base:$TAG_VERSION",`
-  "-t $ORG_TAG_NAME/nipm_base:latest",`
-  "-f $DOCKERFILE_BASE",`
+  "-t ${baseImage}:$TAG_VERSION",`
+  "-t ${baseImage}:latest",`
+  "-f Dockerfile.BaseNIPM",`
+  "--target", $baseTarget,`
   "."
 )
 If($process.ExitCode -ne '0') {
@@ -66,9 +68,9 @@ If($process.ExitCode -ne '0') {
   Exit $process.ExitCode
 }
 If($PUSH_AFTER_BUILD) {
-  $push_proc = (Start-Process -Wait -PassThru docker -ArgumentList "push", "$ORG_TAG_NAME/nipm_base:$TAG_VERSION")
+  $push_proc = (Start-Process -Wait -PassThru docker -ArgumentList "push", "${baseImage}:$TAG_VERSION")
   If($push_proc.ExitCode -eq  '0') {
-    $push_proc = (Start-Process -Wait -PassThru docker -ArgumentList "push", "$ORG_TAG_NAME/nipm_base:latest")
+    $push_proc = (Start-Process -Wait -PassThru docker -ArgumentList "push", "${baseImage}:latest")
   }
   If ($push_proc.ExitCode -ne '0') {
     Write-Host ("Failed to push images for nipm_base (exit code: $push_proc.ExitCode)")
@@ -141,6 +143,7 @@ $configs | ForEach-Object -Parallel {
       "--build-arg GO_SERVER_URL=$using:GO_SERVER_URL",`
       "--build-arg year=$($_.year)",`
       "--build-arg bitness=`"$($config.bitness)`"",`
+      "--build-arg `"BASE_IMAGE=$using:baseImageRef`"",`
       "."
     )
     If($process.ExitCode -ne '0') {
