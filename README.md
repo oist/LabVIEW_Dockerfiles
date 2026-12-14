@@ -18,7 +18,8 @@ In this case, a wider range of host OS versions and container base images can be
 If HyperV is unavailable or undesirable, containers can be run on Windows using "process isolation", but this has much stricter requirements on the host OS - in particular, the images from which your containers run must be based on the same OS version. Further information about this case can be found here: [Docker on Windows without Hyper-V](https://poweruser.blog/docker-on-windows-10-without-hyper-v-a529897ed1cc).\
 This Microsoft documentation page ([Windows container version compatibility](https://docs.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/version-compatibility?tabs=windows-server-2022%2Cwindows-10-21H1)) lists the possible combinations of Docker Host OS and image OS - each version of Windows Server since 2016 has one matching container base image, but for "Windows Client host OS" (Windows 10, 11), there are fewer options available. Check the linked page for up-to-date information.
 
-If using process isolation without HyperV, you may need to adjust the FROM line in the `Dockerfile.GoCD_Base` dockerfile, in order to match your installed system OS version.\
+The base images (both targets of `Dockerfile.BaseNIPM`) default to `servercore:ltsc2019` (build 17763), which is the newest base image that runs on a Windows 10 host with HyperV isolation, and is still serviced by Microsoft.
+On a newer host (for example Windows Server 2022, or with process isolation), pass a different tag with the `-BaseOS` parameter of `buildAllImages.ps1` (or `--build-arg BASE_OS_TAG=...`), for example `-BaseOS ltsc2022`.\
 Available tags can be found on the [DockerHub (Windows base OS images)](https://hub.docker.com/_/microsoft-windows-base-os-images) page.
 
 The rest of this README assumes that you have a functioning Windows Docker engine. To test this, you can run commands like those suggested here: [Get started: Run your first Windows container](https://docs.microsoft.com/en-us/virtualization/windowscontainers/quick-start/run-your-first-container). Note that as of the time of writing this, the first example on that page uses `nanoserver:ltsc2022`, which requires Windows 10 21H1 or newer. If you are using an older Windows build (such as 20H2, or 2004), then you could replace this reference with an older image of nanoserver, for example `mcr.microsoft.com/windows/nanoserver:ltsc2019`.
@@ -75,19 +76,29 @@ Additionally, the `buildAllImages.ps1` script can make use of a specific [Docker
 ```
 This allows you to run the Docker engine in Linux containers mode but still build for the Windows context.
 
+Other parameters of `buildAllImages.ps1`:
+- `-Years 2021` builds only the listed LabVIEW versions (default: 2019 and 2021).
+- `-BaseOS ltsc2022` changes the servercore base image (see [Host OS Requirements](#host-os-requirements)).
+- `-TagVersion` sets the image tag. The default is the date and the base OS, for example `261214-ltsc2019`. Each image is also tagged `latest` locally, but only the `-TagVersion` tag is pushed.
+- `-Registry registry.example.org` names the images for a private registry (`registry.example.org/oist/labview_2019_daqmx_gocd:261214-ltsc2019`), and `-Push` pushes them after building. Log in first with `docker login registry.example.org`. `-Push` is refused without `-Registry`, since the images contain the LabVIEW serial number.
+- `-Organization` changes the `oist` part of the image names.
+
+The output of each `docker` command is printed with a `[base]` or `[<year>]` prefix, and saved in `logs\<image>_<tag>.log`, with the serial number masked.
+Each image is labelled with the commit of this repository it was built from, the base OS, and the LabVIEW year, bitness and variant (`docker inspect --format "{{json .Config.Labels}}" <image>`).
+
 
 ### Building without the buildAllImages.ps1 script
 To build a suitable image for use with GoCD, run the following (or similar) commands in the host PowerShell terminal, with Docker installed.\
 In this example, a context (`-c`) is not used and the Docker engine must be directly set to use Windows containers.\
 The tags used can be changed to suit your organization, and if the tags (`:tagname`) are not added, then `latest` is used by default.\
-If the image name for the base image is changed, then the second Dockerfile (`Dockerfile.2019_32bit` in the example below) must be updated in the `FROM` line at the top of the file.
+The base image used by `Dockerfile.general` is passed with `--build-arg BASE_IMAGE=...` (default `oist/nipm_base:latest`); the `_gocd` targets need the `nipm_base_gocd` base image.
 
 ```
-> docker build -t oist/gocd_nipm_base:YYMMDD -t oist/gocd_nipm_base:latest -f .\Dockerfile.GoCD_Base .
-> docker build -t oist/labview_2019_daqmx_gocd:YYMMDD -t oist/labview_2019_daqmx_gocd:latest -f .\Dockerfile.2019_32bit --target labview2019_base --build-arg LABVIEW_SERIAL_NUMBER="yourserialnumberhere" .
+> docker build -t oist/nipm_base_gocd:YYMMDD -f .\Dockerfile.BaseNIPM --target nipm_base_gocd .
+> docker build -t oist/labview_2019_daqmx_gocd:YYMMDD -f .\Dockerfile.general --target labview_base_gocd --build-arg BASE_IMAGE=oist/nipm_base_gocd:YYMMDD --build-arg year=2019 --build-arg bitness=-x86 --build-arg LABVIEW_SERIAL_NUMBER="yourserialnumberhere" .
 ```
 
-The combination of these commands will produce two images, one base (`oist/gocd_nipm_base`) and one for 32-bit LabVIEW 2019 with DAQmx but not cRIO (`oist/labview_2019_daqmx_gocd`).\
+The combination of these commands will produce two images, one base (`oist/nipm_base_gocd`) and one for 32-bit LabVIEW 2019 with DAQmx but not cRIO (`oist/labview_2019_daqmx_gocd`).\
 The name of the second image will be used to run containers for building code - see [GoCD specific instructions](./readme_content/GoCD_Specific_Instructions.md) for further details.
 
 ### Testing the built image
@@ -100,11 +111,11 @@ From that shell, you can run commands like `g-cli`, `LabVIEWCLI.exe` and `git`, 
 
 ## Changes to build for other platforms
 
-The Docker images built using the files `Dockerfile.2019_32bit` and `Dockerfile.2019_64bit` use the image produced by the `Dockerfile.GoCD_Base` as their base image.\
-This is done to allow use with the [GoCD Continuous Delivery](https://www.gocd.org/) system.\
-If you want to use these images with Jenkins or other CI/CD systems/build orchestrators, then you should modify the Dockerfile.GoCD_Base to remove the `OpenJDK` section (unless you need the Java Development Kit for your other platform) and the `go-agent.ps1` script (which handles agent registration and task allocation). Additionally, the `CMD` line should be removed or modified.
+`Dockerfile.BaseNIPM` has two targets. `nipm_base` contains NIPM, 7-Zip, Git and PowerShell 7, and `nipm_base_gocd` adds the `OpenJDK` and the `go-agent.ps1` script (which handles agent registration and task allocation), with a `CMD` that starts it.\
+The GoCD images are built on `nipm_base_gocd`, to allow use with the [GoCD Continuous Delivery](https://www.gocd.org/) system.\
+If you want to use these images with Jenkins or other CI/CD systems/build orchestrators, build on the `nipm_base` target instead, and use the non-`_gocd` targets of `Dockerfile.general`.
 
-The `buildAllImages.ps1` script will incorporate these changes by simply not passing the `-IncludeGoCD` switch:
+The `buildAllImages.ps1` script does this when the `-IncludeGoCD` switch is not passed:
 ```
 > .\buildAllImages.ps1 -LABVIEW_SERIAL_NUMBER "A123B456" # Don't pass -IncludeGoCD
 ```

@@ -3,7 +3,11 @@
 #   nipm_base       NIPM, 7-Zip, Git and PowerShell 7 (for any CI system).
 #   nipm_base_gocd  nipm_base plus OpenJDK and go-agent.ps1, for GoCD elastic agents.
 # Select one with --target; buildAllImages.ps1 does this according to -IncludeGoCD.
-FROM mcr.microsoft.com/windows/servercore:20H2 AS nipm_base
+# The servercore tag must not be newer than the host OS when using Hyper-V isolation.
+# ltsc2019 (build 17763) is the newest that runs on a Windows 10 22H2 host (build 19045), and is still serviced.
+# Override with --build-arg BASE_OS_TAG=ltsc2022 (or the -BaseOS parameter of buildAllImages.ps1) on a newer host.
+ARG BASE_OS_TAG=ltsc2019
+FROM mcr.microsoft.com/windows/servercore:${BASE_OS_TAG} AS nipm_base
 LABEL maintainer="Christian Butcher <christian.butcher@oist.jp>"
 
 # Use the OS default TLS versions (including TLS 1.2) in .NET Framework applications such as
