@@ -2,12 +2,13 @@
 # The version would not be necessary if this is executed before adding fake packages with higher version numbers.
 [CmdletBinding(PositionalBinding=$false)]
 Param(
-  [ValidateSet("2019", "2021")]
-  [string] $year
+  # The version settings (versions\<year>.psd1, copied into the image).
+  [string] $SettingsPath = 'C:\labview-version.psd1'
 )
 
-# These versions need to be available in the feeds added by the AddFeeds PowerShell script.
-$DAQMX_CORE_VERSION = If ($year -eq "2019") { "19.5.0.49152-0+f0" } Else { "21.0.0.49316-0+f164" }
+# This version needs to be available in the feeds added by the AddFeeds PowerShell script.
+$DAQMX_CORE_VERSION = (Import-PowerShellDataFile $SettingsPath).DAQmxCoreVersion
+If (!$DAQMX_CORE_VERSION) { throw "DAQmxCoreVersion is missing from $SettingsPath" }
 nipkg.exe download --no-dependency-check ni-daqmx-runtime-core=$DAQMX_CORE_VERSION
 $DAQMX_CORE_PKG = Get-ChildItem -Include "ni-daqmx-runtime-core_*" -Name;
 

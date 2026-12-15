@@ -40,16 +40,26 @@ See [StackOverflow: Not able to access internet inside docker windows container]
 
 Alternatively, you can pass the `--network "Default Switch"` argument to your Docker build commands, but this would require editing the build commands (and, if you use it, the `buildAllImages.ps1` script).
 
-## Serial Numbers and Activation
+## LabVIEW versions, Serial Numbers and Activation
 
-To activate LabVIEW, a serial number must be passed as a build argument to the dockerfiles. 
+Each LabVIEW version has a settings file, `versions\<year>.psd1`, containing the versions of the NI package feeds, the `ni-daqmx-runtime-core` version, how LabVIEW is licensed (`Licensing`), and the NI License Manager versions used to activate LabVIEW, the Real-Time module and the FPGA module.
+To add a LabVIEW version, add a file for it (copying an existing one), and pass its year to `-Years` (by default, every version with a settings file is built).
+Only the file for the year being built is copied into an image (as `C:\labview-version.psd1`), so adding or changing one version's file does not invalidate the build cache of the others.
+
+`Licensing` is one of:
+- `serial`: the products are activated with a serial number when the image is built (by `Set-LabVIEWLicense.ps1`). LabVIEW 2019 and 2021 use this.
+- `server`: a network licence server (LabVIEW 2022-2025). This is not implemented yet: the containers would need to configure the licence server when they start (for example from an environment variable set in the GoCD elastic profile), and `buildAllImages.ps1` refuses such versions.
+- `none`: the image is not licensed and needs no serial number (LabVIEW 2026 and later, started with `--headless` for CI).
+
+With `serial` licensing, a serial number must be passed as a build argument to the dockerfiles: `LABVIEW_SERIAL_NUMBER`, and optionally `RT_SERIAL_NUMBER` and `FPGA_SERIAL_NUMBER` for modules with their own serial numbers (otherwise `LABVIEW_SERIAL_NUMBER` is used for them).
+`buildAllImages.ps1` takes a default serial number (`-LABVIEW_SERIAL_NUMBER`) and serial numbers for particular versions or products (`-SerialNumbers @{ '2019' = '...'; '2021' = '...'; '2021_FPGA' = '...' }`): for each product it uses `'<year>_<product>'`, then `'<year>'`, then the default. It checks that every version being built has its serial numbers before starting any build.
 
 This is shown in the examples in the section describing building the images, but it is important to note that the value passed into the build process will not be hidden - that is, it can be inspected from the image.\
 As a result, you should not use this method to activate LabVIEW if you intend to share the Docker images with people who do not have access to your LabVIEW serial number.
 
 The activation method used here passes the serial number in the manner described by this forum post: [LabVIEW Continuous Integration License? (JeKo's post, #19)](https://forums.ni.com/t5/Continuous-Integration/LabVIEW-Continuous-Integration-License/m-p/4173792/highlight/true#M392). 
 
-If instead of using a serial number you have a volume license, you would need to adapt that part of the dockerfile (or the `activateLabVIEW{,_RT}.ps1` files), probably in a style similar to that described here: [Licensing LabVIEW with Docker Images (Felipe Pinheiro's blog)](https://felipekb.com/2021/06/30/licensing-labview-with-docker-images/).
+If instead of using a serial number you have a volume license, you would need to adapt `Set-LabVIEWLicense.ps1` (the `server` licensing mode), probably in a style similar to that described here: [Licensing LabVIEW with Docker Images (Felipe Pinheiro's blog)](https://felipekb.com/2021/06/30/licensing-labview-with-docker-images/).
 
 ## Building images for GoCD
 
@@ -77,15 +87,23 @@ Additionally, the `buildAllImages.ps1` script can make use of a specific [Docker
 This allows you to run the Docker engine in Linux containers mode but still build for the Windows context.
 
 Other parameters of `buildAllImages.ps1`:
-- `-Years 2021` builds only the listed LabVIEW versions (default: 2019 and 2021).
+- `-Years 2021` builds only the listed LabVIEW versions (default: every version in the `versions` folder).
+- `-SerialNumbers` gives serial numbers for particular versions or products (see [LabVIEW versions, Serial Numbers and Activation](#labview-versions-serial-numbers-and-activation)). `-LABVIEW_SERIAL_NUMBER` is then only needed for versions without their own entry.
 - `-BaseOS ltsc2022` changes the servercore base image (see [Host OS Requirements](#host-os-requirements)).
 - `-TagVersion` sets the image tag. The default is the date and the base OS, for example `261214-ltsc2019`. Each image is also tagged `latest` locally, but only the `-TagVersion` tag is pushed.
 - `-Registry registry.example.org` names the images for a private registry (`registry.example.org/oist/labview_2019_daqmx_gocd:261214-ltsc2019`), and `-Push` pushes them after building. Log in first with `docker login registry.example.org`. `-Push` is refused without `-Registry`, since the images contain the LabVIEW serial number.
 - `-Organization` changes the `oist` part of the image names.
 - `-MaxParallel 2` limits how many image chains are built at once (default 4). After the base image, the images are built in one chain per year and bitness: the 32-bit chain builds the base, cRIO and FPGA images in turn (each builds on the previous one), and the 64-bit chain builds its image alongside. Lower this if the host runs short of memory, disk throughput or bandwidth.
+- `-Pull` pulls the servercore image before building the base image, to include Microsoft's latest monthly patches. Without it, a servercore image already on the host is reused.
+- `-ManifestPath images.json` sets where the list of built (and pushed) images is written, as JSON (default `logs\images_<tag>.json`). It is written on failure too, listing only the images that succeeded.
 
-The output of each `docker` command is printed with a `[base]` or `[<year> <x86|x64>]` prefix, and saved in `logs\<image>_<tag>.log`, with the serial number masked.
-Each image is labelled with the commit of this repository it was built from, the base OS, and the LabVIEW year, bitness and variant (`docker inspect --format "{{json .Config.Labels}}" <image>`).
+The output of each `docker` command is printed with a `[base]` or `[<year> <x86|x64>]` prefix, and saved in `logs\<image>_<tag>.log`, with the serial numbers masked.
+Each image is labelled with the commit of this repository it was built from, the base OS, and the LabVIEW year, bitness, variant and licensing (`docker inspect --format "{{json .Config.Labels}}" <image>`).
+
+### Building from GoCD
+The `gocd` folder contains the scripts used by the `LabVIEW_Docker_Images` pipeline in the [GoCD_Configs](https://github.com/oist/GoCD_Configs) repository, which builds and pushes the images from a static agent on the Docker host:
+- `gocd\Build-ImagesForGoCD.ps1` logs in to the registry with credentials from environment variables (GoCD secrets), runs `buildAllImages.ps1 -IncludeGoCD -Registry ... -Push -Pull` with the tag `<yyMMdd>-<base OS>-<pipeline counter>`, and logs out again. The login is held in a temporary `DOCKER_CONFIG` folder in the job's working directory, which is removed at the end (and when the job is cancelled).
+- `gocd\Switch-ElasticProfiles.ps1` points the GoCD elastic agent profiles at the images in the list written by `buildAllImages.ps1`, using the GoCD API. Profiles are matched by image name (for example `labview_2019_daqmx_gocd`), ignoring registry, organization and tag. Use `-WhatIf` to see the changes first. The previous images are saved to a file, which `-RestorePath` accepts to switch back.
 
 
 ### Building without the buildAllImages.ps1 script
@@ -179,8 +197,8 @@ Presumably this _would_ prevent running such applications within an Docker conta
 
 ## NIPM Feeds and Parsing
 
-The feeds used by NIPM to install packages are specified in the respective AddFeeds_2019-{32,64}bit.ps1 scripts.\
-These can be modified to use different versions - an attempt has been made to simplify this with variables at the top of those files, but NI don't guarantee the stability or predictability of their Feed URLs, so you should check any changes you make.\
+The feeds used by NIPM to install packages are added by the `AddFeeds.ps1` script, using the feed versions in `versions\<year>.psd1`.\
+These can be modified to use different versions, but NI don't guarantee the stability or predictability of their Feed URLs, so you should check any changes you make.\
 A suitable method to find appropriate Feed URLs is to run `nipkg.exe list-source-feeds my_exact_package_name` on a computer with that package (or more accurately, a suitable feed for that package) installed/provisioned. This command does not allow wildcards in the package name - to find a package name, you can use `nipkg info my_approximate_package_*` or similar (in this case, the value that is required is listed under the "Package" entry).\
 Further information can be found on the NI forums, for example at [List of NI Feeds](https://forums.ni.com/t5/NI-Package-Manager-NIPM/List-of-NI-Feeds/td-p/4245796).
 

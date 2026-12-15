@@ -4,23 +4,31 @@
 # Within a chain the images are built in series: the 32-bit cRIO and FPGA images build on the 32-bit base image's
 # layers, while the 64-bit image shares nothing with them beyond the base image (bitness is used from the first RUN).
 # Output from each build is printed with a "[<year> <x86|x64>]" prefix and also written to logs\<image>_<tag>.log.
-# The LabVIEW serial number is masked in the printed output and the log files.
+# Each LabVIEW version's settings (feeds, licensing and activation versions) are in versions\<year>.psd1.
+# The serial numbers are masked in the printed output and the log files.
 #
 # Examples:
 #   .\buildAllImages.ps1 -LABVIEW_SERIAL_NUMBER "A123B456" -IncludeGoCD -Context windows
 #   .\buildAllImages.ps1 -LABVIEW_SERIAL_NUMBER "A123B456" -IncludeGoCD -Registry registry.example.org -Push
 #   .\buildAllImages.ps1 -LABVIEW_SERIAL_NUMBER "A123B456" -IncludeGoCD -Years 2021 -TagVersion 261214b-ltsc2019
+#   .\buildAllImages.ps1 -SerialNumbers @{ '2019' = 'A123B456'; '2021' = 'C789D012'; '2021_FPGA' = 'E345F678' } -IncludeGoCD
 
 # The validate pattern here protects against picking up '-LABVIEW_SERIAL_NUMBER="blah"' via positional parameter
 [CmdletBinding(PositionalBinding=$false)]
 Param(
-  [Parameter(Mandatory)]
+  # Default serial number, for every LabVIEW version and product without a more specific entry in -SerialNumbers.
+  # Only versions with Licensing = 'serial' (in versions\<year>.psd1) need one.
   [ValidatePattern("^[0-9A-z]*$")]
   [string]
   $LABVIEW_SERIAL_NUMBER,
 
-  # LabVIEW versions to build. Each must also be supported by AddFeeds.ps1, InstallDAQmxCore.ps1 and Dockerfile.general.
-  [string[]] $Years = @("2019", "2021"),
+  # Serial numbers for particular versions and products, keyed by '<year>' or '<year>_<product>', where the product
+  # is LabVIEW, RealTime or FPGA. For each product the most specific entry is used: '<year>_<product>', then '<year>',
+  # then -LABVIEW_SERIAL_NUMBER. For example @{ '2019' = 'A123B456'; '2021' = 'C789D012'; '2021_FPGA' = 'E345F678' }.
+  [hashtable] $SerialNumbers = @{},
+
+  # LabVIEW versions to build. Each needs a settings file, versions\<year>.psd1. Default: every version there.
+  [string[]] $Years,
 
   # Tag of mcr.microsoft.com/windows/servercore to build on. It must not be newer than the OS of the host
   # running the containers (ltsc2019 for a Windows 10 host; see the README).
@@ -48,6 +56,14 @@ Param(
   [ValidateRange(1, 16)]
   [int] $MaxParallel = 4,
 
+  # Pull the servercore image before building the base image, to pick up its latest monthly patches.
+  # Without it, a servercore image already on the host is reused.
+  [switch] $Pull,
+
+  # JSON file listing the images built (and pushed) by this run, for example for updating GoCD elastic profiles.
+  # Default: logs\images_<TagVersion>.json. It is written on failure too, listing only the images that succeeded.
+  [string] $ManifestPath,
+
   # Include or exclude GoCD from the images (default is excluded)
   [switch] $IncludeGoCD,
   [switch] $SkipGoCDConnection, # See below
@@ -57,9 +73,61 @@ Param(
 $ErrorActionPreference = 'Stop'
 
 If ($Push -and !$Registry) {
-  # The images contain the LabVIEW serial number and activation, so never push them to Docker Hub by default.
+  # The images contain NI software and (with serial licensing) the serial number and activation,
+  # so never push them to Docker Hub by default.
   throw "-Push requires -Registry (a private registry): the images contain the LabVIEW serial number."
 }
+
+# The settings for each LabVIEW version (versions\<year>.psd1).
+$VersionsDir = Join-Path $PSScriptRoot 'versions'
+$availableYears = @(Get-ChildItem -Path $VersionsDir -Filter '*.psd1' | ForEach-Object { $_.BaseName } | Sort-Object)
+If (!$Years) { $Years = $availableYears }
+$VersionSettings = @{}
+ForEach ($year in $Years) {
+  If ($year -notin $availableYears) {
+    throw "There are no settings for LabVIEW $year`: add versions\$year.psd1 (available: $($availableYears -join ', '))."
+  }
+  $VersionSettings[$year] = Import-PowerShellDataFile (Join-Path $VersionsDir "$year.psd1")
+}
+
+# The products activated in each image variant, and the build argument that passes each product's serial number.
+$VariantProducts = @{ base = @('LabVIEW'); crio = @('LabVIEW', 'RealTime'); fpga = @('LabVIEW', 'RealTime', 'FPGA') }
+$SerialBuildArgNames = @{ LabVIEW = 'LABVIEW_SERIAL_NUMBER'; RealTime = 'RT_SERIAL_NUMBER'; FPGA = 'FPGA_SERIAL_NUMBER' }
+
+# The serial number for a version and product: '<year>_<product>', then '<year>' in -SerialNumbers, then the default.
+Function Resolve-SerialNumber([string] $Year, [string] $Product) {
+  ForEach ($key in "${Year}_$Product", $Year) {
+    If ($SerialNumbers[$key]) { return $SerialNumbers[$key] }
+  }
+  return $LABVIEW_SERIAL_NUMBER
+}
+
+# Check the licensing of every version before building anything, and collect the serial numbers to mask.
+$Secrets = @()
+ForEach ($year in $Years) {
+  $licensing = $VersionSettings[$year].Licensing
+  switch ($licensing) {
+    'serial' {
+      ForEach ($product in $SerialBuildArgNames.Keys) {
+        $serial = Resolve-SerialNumber $year $product
+        If (!$serial) {
+          throw ("LabVIEW $year is licensed with a serial number (versions\$year.psd1), but there is none for $product`: " +
+            "pass -LABVIEW_SERIAL_NUMBER, or -SerialNumbers with a '$year' or '${year}_$product' entry.")
+        }
+        If ($serial -notmatch '^[0-9A-Za-z]+$') { throw "The serial number for LabVIEW $year $product may only contain letters and digits." }
+        $Secrets += $serial
+      }
+    }
+    'server' {
+      throw ("LabVIEW $year uses Licensing = 'server', which is not implemented yet: " +
+        "the containers would need to configure the licence server when they start (see the README).")
+    }
+    'none' { }
+    default { throw "Unknown Licensing value '$licensing' in versions\$year.psd1 (expected serial, server or none)." }
+  }
+}
+$Secrets = @(@($Secrets) + @($SerialNumbers.Values) + @($LABVIEW_SERIAL_NUMBER) |
+  Where-Object { $_ } | Sort-Object -Unique | Sort-Object -Property Length -Descending)
 If (!$TagVersion) {
   $TagVersion = "$(Get-Date -Format 'yyMMdd')-$BaseOS"
 }
@@ -102,11 +170,11 @@ Function Invoke-Docker {
     [string] $Context,
     [string] $Prefix = '',
     [string] $LogFile,
-    [string] $Secret
+    [string[]] $Secrets
   )
   $ErrorActionPreference = 'Continue' # docker writes progress to stderr
   $allArgs = @(If ($Context) { '-c'; $Context }) + $Arguments
-  $mask = { Param($text) If ($Secret) { $text.Replace($Secret, '***') } Else { $text } }
+  $mask = { Param($text) ForEach ($secret in $Secrets) { If ($secret) { $text = $text.Replace($secret, '***') } }; $text }
   $command = & $mask "docker $($allArgs -join ' ')"
   Write-Host "$Prefix$command"
   If ($LogFile) { "> $command" | Out-File -FilePath $LogFile -Append }
@@ -120,6 +188,20 @@ Function Invoke-Docker {
 
 $LogDir = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+If (!$ManifestPath) { $ManifestPath = Join-Path $LogDir "images_$TagVersion.json" }
+$ManifestPath = [System.IO.Path]::GetFullPath($ManifestPath, (Get-Location).Path)
+
+Function Write-Manifest {
+  Param([object[]] $Images)
+  [ordered]@{
+    tag = $TagVersion
+    registry = $Registry
+    revision = $Revision
+    baseOS = $BaseOS
+    images = @($Images)
+  } | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding utf8
+  Write-Host "Wrote the list of built images to $ManifestPath"
+}
 
 Push-Location $PSScriptRoot
 Try {
@@ -128,28 +210,34 @@ Try {
   $baseTarget = If ($IncludeGoCD) {'nipm_base_gocd'} Else {'nipm_base'}
   $baseImage = "$ImagePrefix/$baseTarget"
   $baseImageRef = "${baseImage}:$TagVersion"
-  $exitCode = Invoke-Docker -Context $Context -Secret $LABVIEW_SERIAL_NUMBER -Prefix '[base] ' `
-    -LogFile (Join-Path $LogDir "${baseTarget}_$TagVersion.log") -Arguments @(
-      'build',
-      '-t', "${baseImage}:$TagVersion",
-      '-t', "${baseImage}:latest",
-      '-f', 'Dockerfile.BaseNIPM',
-      '--target', $baseTarget,
-      '--build-arg', "BASE_OS_TAG=$BaseOS",
-      '--label', "org.opencontainers.image.revision=$Revision",
-      '--label', "jp.oist.windows.servercore=$BaseOS",
-      '.'
-    )
+  $baseBuildArgs = @(
+    'build',
+    '-t', "${baseImage}:$TagVersion",
+    '-t', "${baseImage}:latest",
+    '-f', 'Dockerfile.BaseNIPM',
+    '--target', $baseTarget,
+    '--build-arg', "BASE_OS_TAG=$BaseOS",
+    '--label', "org.opencontainers.image.revision=$Revision",
+    '--label', "jp.oist.windows.servercore=$BaseOS"
+  )
+  If ($Pull) { $baseBuildArgs += '--pull' }
+  $baseBuildArgs += '.'
+  $exitCode = Invoke-Docker -Context $Context -Secrets $Secrets -Prefix '[base] ' `
+    -LogFile (Join-Path $LogDir "${baseTarget}_$TagVersion.log") -Arguments $baseBuildArgs
   If ($exitCode -ne 0) {
+    Write-Manifest -Images @()
     Write-Error "Exiting because the base image build returned a non-zero exit code ($exitCode)." -ErrorAction Continue
     Exit $exitCode
   }
+  $baseEntry = [pscustomobject]@{ name = $baseTarget; ref = $baseImageRef; year = $null; arch = $null; variant = 'nipm'; pushed = $false }
   If ($Push) {
-    $exitCode = Invoke-Docker -Context $Context -Secret $LABVIEW_SERIAL_NUMBER -Prefix '[base] ' -Arguments @('push', "${baseImage}:$TagVersion")
+    $exitCode = Invoke-Docker -Context $Context -Secrets $Secrets -Prefix '[base] ' -Arguments @('push', "${baseImage}:$TagVersion")
     If ($exitCode -ne 0) {
+      Write-Manifest -Images @($baseEntry)
       Write-Error "Failed to push ${baseImage}:$TagVersion (exit code: $exitCode)." -ErrorAction Continue
       Exit $exitCode
     }
+    $baseEntry.pushed = $true
   }
 
   # The _gocd targets download the agent files from the GoCD server, so are skipped with -SkipGoCDConnection.
@@ -207,6 +295,18 @@ Try {
   # One chain per year and bitness. The (longer) 32-bit chains are listed first, so they start first
   # when -MaxParallel is lower than the number of chains.
   $buildConfigs = ForEach ($y in $Years) { createBuildConfig $y | Add-Member -NotePropertyName year -NotePropertyValue $y -PassThru }
+  # Licensing, and the serial number build arguments each image needs (none unless Licensing = 'serial').
+  ForEach ($config in $buildConfigs) {
+    $licensing = $VersionSettings[$config.year].Licensing
+    $serialArgs = @()
+    If ($licensing -eq 'serial') {
+      ForEach ($product in $VariantProducts[$config.variant]) {
+        $serialArgs += '--build-arg', "$($SerialBuildArgNames[$product])=$(Resolve-SerialNumber $config.year $product)"
+      }
+    }
+    $config | Add-Member -NotePropertyName licensing -NotePropertyValue $licensing
+    $config | Add-Member -NotePropertyName serialBuildArgs -NotePropertyValue $serialArgs
+  }
   $chains = ForEach ($arch in 'x86', 'x64') {
     ForEach ($year in $Years) {
       [pscustomobject]@{ year = $year; arch = $arch; imageConfigs = @($buildConfigs | Where-Object { $_.year -eq $year -and $_.arch -eq $arch }) }
@@ -221,6 +321,7 @@ Try {
     $chainName = "$year $($_.arch)"
     $prefix = "[$chainName] "
     $failures = @()
+    $built = @()
     ForEach ($config in $_.imageConfigs) {
       $image = "$using:ImagePrefix/$($config.tagname)"
       $tag = "${image}:$using:TagVersion"
@@ -232,19 +333,19 @@ Try {
         '-f', 'Dockerfile.general',
         '--target', $config.target,
         '--build-arg', "BASE_IMAGE=$using:baseImageRef",
-        '--build-arg', "LABVIEW_SERIAL_NUMBER=$using:LABVIEW_SERIAL_NUMBER",
         '--build-arg', "year=$year",
         '--build-arg', "bitness=$($config.bitness)",
         '--label', "org.opencontainers.image.revision=$using:Revision",
         '--label', "jp.oist.windows.servercore=$using:BaseOS",
         '--label', "jp.oist.labview.year=$year",
         '--label', "jp.oist.labview.bitness=$($config.arch)",
-        '--label', "jp.oist.labview.variant=$($config.variant)"
-      )
+        '--label', "jp.oist.labview.variant=$($config.variant)",
+        '--label', "jp.oist.labview.licensing=$($config.licensing)"
+      ) + $config.serialBuildArgs
       If ($using:GO_SERVER_URL) { $buildArgs += '--build-arg', "GO_SERVER_URL=$using:GO_SERVER_URL" }
       $buildArgs += '.'
       $logFile = Join-Path $using:LogDir "$($config.tagname)_$using:TagVersion.log"
-      $exitCode = Invoke-Docker -Context $using:Context -Secret $using:LABVIEW_SERIAL_NUMBER -Prefix $prefix `
+      $exitCode = Invoke-Docker -Context $using:Context -Secrets $using:Secrets -Prefix $prefix `
         -LogFile $logFile -Arguments $buildArgs
       If ($exitCode -ne 0) {
         # Later images in this chain are skipped: they build on the failed one. Other chains continue.
@@ -252,17 +353,22 @@ Try {
         break
       }
       Write-Host -ForegroundColor Green "${prefix}Finished building the $($config.description) image ($tag)"
+      $entry = [pscustomobject]@{ name = $config.tagname; ref = $tag; year = $year; arch = $config.arch; variant = $config.variant; licensing = $config.licensing; pushed = $false }
       If ($using:Push) {
-        $exitCode = Invoke-Docker -Context $using:Context -Secret $using:LABVIEW_SERIAL_NUMBER -Prefix $prefix -Arguments @('push', $tag)
+        $exitCode = Invoke-Docker -Context $using:Context -Secrets $using:Secrets -Prefix $prefix -Arguments @('push', $tag)
         If ($exitCode -ne 0) {
           $failures += "push of $tag failed (exit code $exitCode)"
         } Else {
+          $entry.pushed = $true
           Write-Host -ForegroundColor Green "${prefix}Pushed $tag"
         }
       }
+      $built += $entry
     }
-    [pscustomobject]@{ Chain = $chainName; Failures = $failures }
+    [pscustomobject]@{ Chain = $chainName; Failures = $failures; Built = $built }
   }
+
+  Write-Manifest -Images (@($baseEntry) + @($results | ForEach-Object { $_.Built }))
 
   $failed = @($results | Where-Object { $_.Failures.Count -gt 0 })
   If ($failed.Count -gt 0) {
