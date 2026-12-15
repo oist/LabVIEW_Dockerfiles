@@ -36,7 +36,7 @@ RUN powershell.exe "setx PATH \"%PATH%;C:\Program Files\National Instruments\NI 
 RUN nipkg.exe set-config nipkg.cachepackages=false
 
 # Add 7zip
-ARG 7z_Url="https://www.7-zip.org/a/7z2600-x64.exe"
+ARG 7z_Url="https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe"
 RUN powershell.exe -Command `
 	$ProgressPreference = 'SilentlyContinue'; `
 	$ErrorActionPreference = 'Stop'; `
