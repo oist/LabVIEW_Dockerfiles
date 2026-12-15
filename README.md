@@ -89,6 +89,11 @@ Other parameters of `buildAllImages.ps1`:
 The output of each `docker` command is printed with a `[base]` or `[<year> <x86|x64>]` prefix, and saved in `logs\<image>_<tag>.log`, with the serial number masked.
 Each image is labelled with the commit of this repository it was built from, the base OS, and the LabVIEW year, bitness and variant (`docker inspect --format "{{json .Config.Labels}}" <image>`).
 
+### Building from GoCD
+The `gocd` folder contains the scripts used by the `LabVIEW_Docker_Images` pipeline in the [GoCD_Configs](https://github.com/oist/GoCD_Configs) repository, which builds and pushes the images from a static agent on the Docker host:
+- `gocd\Build-ImagesForGoCD.ps1` logs in to the registry with credentials from environment variables (GoCD secrets), runs `buildAllImages.ps1 -IncludeGoCD -Registry ... -Push -Pull` with the tag `<yyMMdd>-<base OS>-<pipeline counter>`, and logs out again. The login is held in a temporary `DOCKER_CONFIG` folder in the job's working directory, which is removed at the end (and when the job is cancelled).
+- `gocd\Switch-ElasticProfiles.ps1` points the GoCD elastic agent profiles at the images in the list written by `buildAllImages.ps1`, using the GoCD API. Profiles are matched by image name (for example `labview_2019_daqmx_gocd`), ignoring registry, organization and tag. Use `-WhatIf` to see the changes first. The previous images are saved to a file, which `-RestorePath` accepts to switch back.
+
 
 ### Building without the buildAllImages.ps1 script
 To build a suitable image for use with GoCD, run the following (or similar) commands in the host PowerShell terminal, with Docker installed.\
