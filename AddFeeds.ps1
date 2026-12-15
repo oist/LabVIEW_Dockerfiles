@@ -1,21 +1,28 @@
-# This script adds feeds to nipkg for a specific build set
-# Defaults focus on LabVIEW 2021, 32-bit.
+# This script adds feeds to nipkg for a specific build set.
+# The feed versions for each LabVIEW year are in versions\<year>.psd1, copied into the image as C:\labview-version.psd1.
 
 [CmdletBinding(PositionalBinding=$false)]
 Param(
-	[ValidateSet("2019", "2021")]
-	[string] $year = "2021",
+	[Parameter(Mandatory)]
+	[string] $year,
 
-	[switch] $x64
+	[switch] $x64,
+
+	[string] $SettingsPath = 'C:\labview-version.psd1'
 )
+$ErrorActionPreference = 'Stop'
 
+$feedVersions = (Import-PowerShellDataFile $SettingsPath).Feeds
+ForEach ($key in 'LabVIEW', 'Modules', 'SVToolkit', 'CompactRIO', 'VISA', 'DAQmx') {
+	If (!$feedVersions[$key]) { throw "Feeds.$key is missing from $SettingsPath" }
+}
 $bitness = If ($x64) { "" } Else { "-x86" }
-$lvVersion = If ($year -eq "2019") { "19.1" } Else { "21.0" }
-$moduleVersionNum = If ($year -eq "2019") { "19.0" } Else { "21.0" }
-$svVersion = If ($year -eq "2019") { "19.0" } Else { "21.5" }
-$crioVersion = If ($year -eq "2019") { "19.5" } Else { "21.0" }
-$visaVersion = If ($year -eq "2019") { "19.5" } Else { "21.0" }
-$daqmxVersion = If ($year -eq "2019") { "19.5" } Else { "21.0" }
+$lvVersion = $feedVersions.LabVIEW
+$moduleVersionNum = $feedVersions.Modules
+$svVersion = $feedVersions.SVToolkit
+$crioVersion = $feedVersions.CompactRIO
+$visaVersion = $feedVersions.VISA
+$daqmxVersion = $feedVersions.DAQmx
 $pkg_root = "https://download.ni.com/support/nipkg/products"
 
 # Feeds are added for 64-bit rt/fpga, but won't be installed by the Dockerfile

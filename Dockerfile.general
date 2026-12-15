@@ -15,8 +15,11 @@ ARG bitness
 # Change the default shell
 SHELL ["powershell"]
 
+# The settings for this LabVIEW year (feed versions, licensing, activation versions).
+COPY versions/${year}.psd1 C:/labview-version.psd1
+
 # Allow execution of powershell scripts
-# Add the appropriate feeds for 2021, 32-bit.
+# Add the feeds for the selected year and bitness.
 COPY AddFeeds.ps1 AddFeeds.ps1
 RUN Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine ; `
 	.\AddFeeds.ps1 -year ${env:year} -x64:(${env:bitness} -ne '-x86'); `
@@ -40,7 +43,7 @@ RUN Expand-Archive FakePackages.zip -DestinationPath "C:\Fake_NIPKGs_Feed\Store"
 # This script is very slow - if you don't need DAQmx, consider removing it to speed up your image build
 # However, it will have little impact on container execution times (just image build time)
 COPY InstallDAQmxCore.ps1 InstallDAQmxCore.ps1
-RUN .\InstallDAQmxCore.ps1 -year ${env:year} ; `
+RUN .\InstallDAQmxCore.ps1 ; `
 	Remove-Item InstallDAQmxCore.ps1;
 
 FROM labview_prep AS labview_base_init
@@ -88,11 +91,12 @@ if( $LASTEXITCODE.Equals(-125071) ) { `
 	exit $LASTEXITCODE `
 }
 
-# Activate LabVIEW
+# Activate LabVIEW, according to the Licensing setting for the selected year (see Set-LabVIEWLicense.ps1).
+# Not needed (and can be left empty) for years with Licensing = 'server' or 'none'.
 ARG LABVIEW_SERIAL_NUMBER
-COPY activateLabVIEW.ps1 .
-RUN .\activateLabVIEW.ps1 -Version "$(If (${env:year} -eq '2019') { '19.0001' } Else { '21.0000' })" -SerialNumber $env:LABVIEW_SERIAL_NUMBER; `
-	Remove-Item activateLabVIEW.ps1
+COPY Set-LabVIEWLicense.ps1 .
+RUN .\Set-LabVIEWLicense.ps1 -Product LabVIEW; `
+	Remove-Item Set-LabVIEWLicense.ps1
 
 # Download and install G_CLI
 ARG g_cli_url="https://github.com/G-CLI/G-CLI/releases/download/v3.0.1/wiresmith_technology_lib_g_cli-3.0.1.98.vip"
@@ -169,11 +173,12 @@ if( $LASTEXITCODE.Equals(-125071) ) { `
 	exit $LASTEXITCODE `
 }
 
-# Activate LabVIEW
+# Activate the Real-Time module. RT_SERIAL_NUMBER defaults to LABVIEW_SERIAL_NUMBER (a suite serial number).
 ARG LABVIEW_SERIAL_NUMBER
-COPY activateLabVIEW_RT.ps1 .
-RUN .\activateLabVIEW_RT.ps1 -Version "$(If (${env:year} -eq '2019') { '19.0000' } Else { '21.0000' })" -SerialNumber $env:LABVIEW_SERIAL_NUMBER; `
-	Remove-Item activateLabVIEW_RT.ps1
+ARG RT_SERIAL_NUMBER
+COPY Set-LabVIEWLicense.ps1 .
+RUN .\Set-LabVIEWLicense.ps1 -Product RealTime; `
+	Remove-Item Set-LabVIEWLicense.ps1
 
 FROM labview_extended AS labview_extended_gocd
 # Allow the startup of ssh-agent in the image without enabling every run.
@@ -194,11 +199,12 @@ ARG bitness
 RUN nipkg.exe install --accept-eulas -y `
 ni-labview-${env:year}-fpga-module${env:bitness}-en
 
-# Activate FPGA module
+# Activate the FPGA module. FPGA_SERIAL_NUMBER defaults to LABVIEW_SERIAL_NUMBER (a suite serial number).
 ARG LABVIEW_SERIAL_NUMBER
-COPY activateLabVIEW_FPGA.ps1 .
-RUN .\activateLabVIEW_FPGA.ps1 -Version "$(If (${env:year} -eq '2019') { '19.0000' } Else { '21.0000' })" -SerialNumber $env:LABVIEW_SERIAL_NUMBER; `
-	Remove-Item activateLabVIEW_FPGA.ps1
+ARG FPGA_SERIAL_NUMBER
+COPY Set-LabVIEWLicense.ps1 .
+RUN .\Set-LabVIEWLicense.ps1 -Product FPGA; `
+	Remove-Item Set-LabVIEWLicense.ps1
 
 FROM labview_fpga AS labview_fpga_gocd
 # Allow the startup of ssh-agent in the image without enabling every run.

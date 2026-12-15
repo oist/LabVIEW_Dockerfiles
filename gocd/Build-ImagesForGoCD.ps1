@@ -6,7 +6,11 @@
 # (DOCKER_CONFIG, in the job's working directory), and the login and directory are removed again at the end.
 #
 # Environment variables, set by the pipeline:
-#   LABVIEW_SERIAL_NUMBER, REGISTRY_USER, REGISTRY_PASSWORD   (from GoCD secrets)
+#   REGISTRY_USER, REGISTRY_PASSWORD   (from GoCD secrets)
+#   LABVIEW_SERIAL_NUMBER              Default serial number (from GoCD secrets), passed to -LABVIEW_SERIAL_NUMBER
+#   LABVIEW_SERIAL_<year>, LABVIEW_SERIAL_<year>_<product>   Optional serial numbers for one version, or one product
+#                   (LABVIEW, REALTIME or FPGA) of one version, passed in -SerialNumbers. For example
+#                   LABVIEW_SERIAL_2021 or LABVIEW_SERIAL_2021_FPGA. Only versions with serial licensing need a serial.
 #   REGISTRY        Registry host (and port), for example registry.example.org
 #   BASE_OS         servercore tag of the base image (default ltsc2019)
 #   MAX_PARALLEL    Optional, passed to -MaxParallel
@@ -40,7 +44,7 @@ If ($LogoutOnly) {
   Exit 0
 }
 
-ForEach ($name in 'LABVIEW_SERIAL_NUMBER', 'REGISTRY', 'REGISTRY_USER', 'REGISTRY_PASSWORD') {
+ForEach ($name in 'REGISTRY', 'REGISTRY_USER', 'REGISTRY_PASSWORD') {
   If (![Environment]::GetEnvironmentVariable($name)) { throw "The environment variable $name is not set." }
 }
 $baseOS = If ($env:BASE_OS) { $env:BASE_OS } Else { 'ltsc2019' }
@@ -56,8 +60,16 @@ Try {
   $env:REGISTRY_PASSWORD | docker login $env:REGISTRY --username $env:REGISTRY_USER --password-stdin | Out-Host
   If ($LASTEXITCODE -ne 0) { throw "docker login to $env:REGISTRY failed." }
 
+  # LABVIEW_SERIAL_2021 -> '2021', LABVIEW_SERIAL_2021_FPGA -> '2021_FPGA' (keys are matched case-insensitively).
+  $serialNumbers = @{}
+  ForEach ($variable in Get-ChildItem env:) {
+    If ($variable.Name -match '^LABVIEW_SERIAL_(\d{4}(_[A-Za-z]+)?)$') { $serialNumbers[$Matches[1]] = $variable.Value }
+  }
+  If ($serialNumbers.Count) { Write-Host "Serial numbers given for: $(($serialNumbers.Keys | Sort-Object) -join ', ')" }
+
   $buildArgs = @{
     LABVIEW_SERIAL_NUMBER = $env:LABVIEW_SERIAL_NUMBER
+    SerialNumbers = $serialNumbers
     IncludeGoCD = $true
     Registry = $env:REGISTRY
     Push = $true
